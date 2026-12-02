@@ -25,8 +25,8 @@
 
  Variables de entorno (opcionales):
      VET_DB        nombre de la base      (default: veterinaria_integrador)
-     VET_USER      usuario                (default: root)
-     VET_PASSWORD  contrasena             (default: vacia)
+     VET_USER      usuario                (default: admin_vet)
+     VET_PASSWORD  contrasena             (default: AdminVet2026!)
      VET_HOST      host                   (default: 127.0.0.1)
      VET_PORT      puerto                 (default: 3306)
 ============================================================================
@@ -44,7 +44,6 @@ from peewee import (
     CharField,
     DateField,
     ForeignKeyField,
-    IntegerField,
     JOIN,
     Model,
     MySQLDatabase,
@@ -57,8 +56,8 @@ from peewee import (
 # ---------------------------------------------------------------------------
 
 DB_NAME = os.getenv("VET_DB", "veterinaria_integrador")
-DB_USER = os.getenv("VET_USER", "root")
-DB_PASSWORD = os.getenv("VET_PASSWORD", "")
+DB_USER = os.getenv("VET_USER", "admin_vet")
+DB_PASSWORD = os.getenv("VET_PASSWORD", "AdminVet2026!")
 DB_HOST = os.getenv("VET_HOST", "127.0.0.1")
 DB_PORT = int(os.getenv("VET_PORT", "3306"))
 

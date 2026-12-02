@@ -124,6 +124,7 @@ pre {
   page-break-inside: avoid; color: #0f172a; border-radius: 2px;
 }
 pre.out { border-left-color: #0f766e; font-size: 7.2pt; background: #f0fdfa; }
+pre.flow { page-break-inside: auto; }
 .ccap {
   font-size: 8pt; font-weight: 700; color: #475569; margin: 10px 0 3px;
   page-break-after: avoid;
@@ -283,13 +284,14 @@ permisos por rol.
 
 <h2 id="s1-3">1.3 Alcance y artefactos</h2>
 <p>
-El alcance funcional comprende once tablas, cinco vistas, cinco usuarios de base de datos y un CRUD
-programático sobre las tablas <code>propietario</code> y <code>mascota</code>. Quedan fuera del alcance
+El alcance funcional comprende once tablas, cinco vistas, cinco usuarios de base de datos, una función y
+un procedimiento almacenados, y un CRUD programático sobre las tablas <code>propietario</code> y
+<code>mascota</code>. Quedan fuera del alcance
 la facturación, la gestión de stock, la asignación de turnos y una interfaz web; se mencionan en la
 retrospectiva como líneas de trabajo futuro.
 </p>
 <p>
-Los artefactos entregados son el script SQL (810 líneas), la aplicación Python (497
+Los artefactos entregados son el script SQL (895 líneas), la aplicación Python (495
 líneas), los cuatro diagramas en <code>img/</code>, este informe en PDF y el repositorio público con
 todo el código versionado.
 </p>
@@ -633,11 +635,11 @@ verificación.
 <h2 id="s5-1">5.1 Estructura del script</h2>
 <div class="tcap">Tabla 23. Secciones del script SQL.</div><table class=""><thead><tr><th>Sección</th><th>Contenido</th></tr></thead><tbody><tr><td>0. Creación de la base</td><td>DROP/CREATE de <code>veterinaria_integrador</code>, charset y modo SQL.</td></tr>
 <tr><td>1. DDL</td><td>Once tablas con PK, FK, UNIQUE, CHECK e índices.</td></tr>
-<tr><td>2. Triggers</td><td>Validación de la fecha de nacimiento en INSERT y UPDATE.</td></tr>
+<tr><td>2. Triggers y FUNCTION</td><td>Validación de la fecha de nacimiento en INSERT y UPDATE, y función <code>fn_edad_anios</code>.</td></tr>
 <tr><td>3. Datos de prueba</td><td>Especies, razas, propietarios, mascotas, veterinarios, consultas, diagnósticos, tratamientos, vacunaciones, cirugías e internaciones.</td></tr>
 <tr><td>4. Vistas</td><td>Cinco vistas de consulta y resumen.</td></tr>
 <tr><td>5. DCL</td><td>Cinco usuarios y sus permisos.</td></tr>
-<tr><td>6. DML</td><td>Transacciones con COMMIT y ROLLBACK, UPDATE multitabla y funciones nativas.</td></tr>
+<tr><td>6. DML</td><td>Transacciones con COMMIT y ROLLBACK, procedimiento <code>sp_alta_mascota</code>, UPDATE multitabla y funciones nativas.</td></tr>
 <tr><td>7. Consultas</td><td>JOIN, GROUP BY/HAVING, LIKE, subconsultas y función de ventana.</td></tr>
 <tr><td>8. Verificación</td><td>Conteo final de filas por tabla.</td></tr></tbody></table>
 
@@ -698,6 +700,13 @@ BEGIN
 END$$
 
 DELIMITER ;</pre>
+<p>
+En la misma sección se define la función <code>fn_edad_anios(p_nacimiento, p_corte)</code>, que devuelve
+la edad en años entre dos fechas. Se declara <code>DETERMINISTIC</code> porque el resultado depende solo
+de sus argumentos: así no exige el privilegio <code>SUPER</code> ni el parámetro
+<code>log_bin_trust_function_creators</code>, que MySQL pide a las funciones no determinísticas cuando el
+registro binario está activo. Se utiliza en la consulta 7.8.
+</p>
 
 <h2 id="s5-3">5.3 DCL y seguridad</h2>
 <p>
@@ -735,23 +744,65 @@ VALUES ('Chispita', '2024-02-01', 'Hembra', 'Sin antecedentes.', @id_duenio_nuev
 
 COMMIT;</pre>
 <p>
-También se incluye una prueba explícita de <code>ROLLBACK</code>: se inserta un registro de prueba, se
-verifica el conteo dentro de la transacción y luego se deshace la operación. La salida real fue 7
-propietarios dentro de la transacción y 6 después del rollback, lo que demuestra que el cambio no se
-persistió.
+Esa transacción confirma el camino feliz, pero no muestra qué ocurre cuando la segunda inserción falla.
+Para cubrir ese caso, la sección 6.4 encapsula el alta en un <code>PROCEDURE</code>: el
+<code>COMMIT</code> y el <code>ROLLBACK</code> dejan de depender de que el operador los escriba y pasan a
+decidirse según el resultado real de las dos inserciones.
 </p>
-<div class="ccap">Listado 6. Prueba de ROLLBACK.</div><pre>START TRANSACTION;
+<div class="ccap">Listado 6. PROCEDURE con COMMIT y ROLLBACK condicional.</div><pre>CREATE PROCEDURE sp_alta_mascota (
+    IN  p_nombre      VARCHAR(50),
+    IN  p_apellido    VARCHAR(50),
+    IN  p_dni         VARCHAR(10),
+    IN  p_telefono    VARCHAR(20),
+    IN  p_email       VARCHAR(100),
+    IN  p_direccion   VARCHAR(150),
+    IN  p_mascota     VARCHAR(50),
+    IN  p_nacimiento  DATE,
+    IN  p_sexo        VARCHAR(10),
+    IN  p_id_raza     INT UNSIGNED,
+    OUT p_resultado   VARCHAR(10),
+    OUT p_id_mascota  INT UNSIGNED
+)
+BEGIN
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        ROLLBACK;
+        SET p_resultado  = 'ROLLBACK';
+        SET p_id_mascota = NULL;
+    END;
 
-INSERT INTO propietario (nombre, apellido, dni, telefono, email, direccion)
-VALUES ('Prueba', 'Rollback', '99000111', '0000000000', 'rollback@mail.com', 'Calle Falsa 123');
+    START TRANSACTION;
 
-SELECT COUNT(*) AS propietarios_dentro_de_la_transaccion FROM propietario;
--- 7
+    INSERT INTO propietario (nombre, apellido, dni, telefono, email, direccion)
+    VALUES (p_nombre, p_apellido, p_dni, p_telefono, p_email, p_direccion);
 
-ROLLBACK;
+    SET @id_duenio_nuevo = LAST_INSERT_ID();
 
-SELECT COUNT(*) AS propietarios_despues_del_rollback FROM propietario;
--- 6</pre>
+    INSERT INTO mascota (nombre, fecha_nacimiento, sexo, antecedentes_clinicos, id_propietario, id_raza)
+    VALUES (p_mascota, p_nacimiento, p_sexo, 'Sin antecedentes.', @id_duenio_nuevo, p_id_raza);
+
+    SET p_id_mascota = LAST_INSERT_ID();
+
+    COMMIT;
+    SET p_resultado = 'COMMIT';
+END</pre>
+<p>
+El <code>EXIT HANDLER</code> captura cualquier error de SQL. Si la segunda inserción falla —por ejemplo,
+porque la raza indicada no existe y la clave foránea la rechaza con el error 1452— se ejecuta el
+<code>ROLLBACK</code> y el propietario tampoco queda registrado. Para comprobarlo se invoca el
+procedimiento dos veces; la salida corresponde a la ejecución real de la validación:
+</p>
+<div class="ccap">Listado 7. Ejecución del procedimiento: alta confirmada y alta rechazada.</div><pre>-- Caso 1: la raza 4 existe -> COMMIT
+CALL sp_alta_mascota('Lucia', 'Ferreyra', '30444555', '2615550111', 'lucia.ferreyra@mail.com',
+                     'San Martin 210', 'Michi', '2023-05-10', 'Hembra', 4,
+                     @resultado_ok, @id_mascota_ok);
+-- resultado: COMMIT | id_mascota_creada: 10 | propietarios con DNI 30444555: 1
+
+-- Caso 2: la raza 9999 no existe -> ERROR 1452 -> ROLLBACK
+CALL sp_alta_mascota('Bruno', 'Sosa', '30444556', '2615550112', 'bruno.sosa@mail.com',
+                     'Belgrano 320', 'Toby', '2022-01-15', 'Macho', 9999,
+                     @resultado_fail, @id_mascota_fail);
+-- resultado: ROLLBACK | id_mascota_creada: NULL | propietarios con DNI 30444556: 0</pre>
 <p>
 El script utiliza funciones nativas de MySQL para el tratamiento de cadenas, fechas y agregaciones:
 </p>
@@ -776,7 +827,7 @@ eliminaron automáticamente, mientras que las consultas restantes conservaron su
 Además del CRUD, el script incluye consultas que ejercitan los contenidos de la materia. La primera es
 un JOIN de cuatro tablas con LEFT JOIN para incluir consultas sin diagnóstico.
 </p>
-<div class="ccap">Listado 7. JOIN de cuatro tablas: historial de una mascota.</div><pre>SELECT
+<div class="ccap">Listado 8. JOIN de cuatro tablas: historial de una mascota.</div><pre>SELECT
     m.nombre                    AS mascota,
     c.fecha,
     c.motivo,
@@ -792,7 +843,7 @@ ORDER BY c.fecha;</pre>
 La segunda agrupa por veterinario y filtra con HAVING los que tienen dos o más consultas. Se incluyen
 las columnas de agrupación en el <code>GROUP BY</code> para cumplir con <code>ONLY_FULL_GROUP_BY</code>.
 </p>
-<div class="ccap">Listado 8. GROUP BY con HAVING.</div><pre>SELECT
+<div class="ccap">Listado 9. GROUP BY con HAVING.</div><pre>SELECT
     CONCAT(v.nombre, ' ', v.apellido) AS veterinario,
     v.especialidad,
     COUNT(c.id_consulta)              AS total_consultas
@@ -806,7 +857,7 @@ La tercera utiliza una función de ventana para clasificar a los veterinarios, i
 consultas (LEFT JOIN). El resultado real fue: Ana Paredes 4 consultas (puesto 1), Raúl Benítez 3
 (puesto 2), Julia Molina 2 (puesto 3) y Esteban Ruiz y Laura Díaz 0 (puesto 4).
 </p>
-<div class="ccap">Listado 9. Ranking con RANK() OVER.</div><pre>SELECT
+<div class="ccap">Listado 10. Ranking con RANK() OVER.</div><pre>SELECT
     veterinario,
     total_consultas,
     RANK() OVER (ORDER BY total_consultas DESC) AS ranking
@@ -822,7 +873,9 @@ ORDER BY ranking;</pre>
 <p>
 También se incluyen búsquedas con <code>LIKE</code>, subconsultas con <code>NOT EXISTS</code> para
 detectar mascotas sin consultas, una subconsulta con <code>MAX</code> para identificar al veterinario con
-más atenciones y consultas sobre las cinco vistas.
+más atenciones y consultas sobre las cinco vistas. La última consulta (7.8) invoca la función
+almacenada <code>fn_edad_anios</code> para calcular la edad de cada mascota y ordenar el resultado por
+ese valor.
 </p>
 
 
@@ -836,12 +889,15 @@ mascota.
 
 <h2>6.1 Arquitectura y conexión</h2>
 <p>
-La conexión se configura mediante variables de entorno, con valores por defecto aptos para un entorno
-local. Esto permite apuntar a otra base o a otro puerto sin modificar el código.
+La conexión se configura mediante variables de entorno. Los valores por defecto apuntan al usuario
+<code>admin_vet</code> definido en el DCL, de modo que la aplicación nunca se conecta como
+<code>root</code>: el script SQL lo ejecuta el administrador del servidor y la aplicación opera con el
+usuario que le corresponde. Cambiar las variables permite apuntar a otra base, a otro puerto o a otro
+usuario sin tocar el código.
 </p>
-<div class="ccap">Listado 10. Configuración de la conexión con peewee y PyMySQL.</div><pre>DB_NAME = os.getenv("VET_DB", "veterinaria_integrador")
-DB_USER = os.getenv("VET_USER", "root")
-DB_PASSWORD = os.getenv("VET_PASSWORD", "")
+<div class="ccap">Listado 11. Configuración de la conexión con peewee y PyMySQL.</div><pre>DB_NAME = os.getenv("VET_DB", "veterinaria_integrador")
+DB_USER = os.getenv("VET_USER", "admin_vet")
+DB_PASSWORD = os.getenv("VET_PASSWORD", "AdminVet2026!")
 DB_HOST = os.getenv("VET_HOST", "127.0.0.1")
 DB_PORT = int(os.getenv("VET_PORT", "3306"))
 
@@ -854,8 +910,8 @@ db = MySQLDatabase(
     charset="utf8mb4",
 )</pre>
 <div class="tcap">Tabla 25. Variables de entorno de la aplicación.</div><table class=""><thead><tr><th>Variable</th><th>Valor por defecto</th><th>Descripción</th></tr></thead><tbody><tr><td><code>VET_DB</code></td><td><code>veterinaria_integrador</code></td><td>Nombre de la base de datos.</td></tr>
-<tr><td><code>VET_USER</code></td><td><code>root</code></td><td>Usuario de MySQL.</td></tr>
-<tr><td><code>VET_PASSWORD</code></td><td>vacío</td><td>Contraseña del usuario.</td></tr>
+<tr><td><code>VET_USER</code></td><td><code>admin_vet</code></td><td>Usuario de MySQL, creado por el DCL.</td></tr>
+<tr><td><code>VET_PASSWORD</code></td><td><code>AdminVet2026!</code></td><td>Contraseña del usuario.</td></tr>
 <tr><td><code>VET_HOST</code></td><td><code>127.0.0.1</code></td><td>Host del servidor.</td></tr>
 <tr><td><code>VET_PORT</code></td><td><code>3306</code></td><td>Puerto del servidor.</td></tr></tbody></table>
 
@@ -865,7 +921,7 @@ Cada modelo declara su tabla, sus campos y sus relaciones. La clave foránea se 
 <code>ForeignKeyField</code>, lo que permite navegar desde una mascota hacia su propietario y su raza
 sin escribir el JOIN manualmente.
 </p>
-<div class="ccap">Listado 11. Modelos Propietario y Mascota.</div><pre>class Propietario(BaseModel):
+<div class="ccap">Listado 12. Modelos Propietario y Mascota.</div><pre>class Propietario(BaseModel):
     id_propietario = AutoField()
     nombre = CharField(max_length=50)
     apellido = CharField(max_length=50)
@@ -908,7 +964,7 @@ mascota y, si el propietario queda sin mascotas, también se elimina el dueño.
 <tr><td>Crear</td><td><code>crear_propietario_con_mascota()</code></td><td>INSERT en propietario + INSERT en mascota.</td><td><code>db.atomic()</code></td></tr>
 <tr><td>Actualizar</td><td><code>actualizar_duenio_y_mascota()</code></td><td>UPDATE en propietario + UPDATE en mascota.</td><td><code>db.atomic()</code></td></tr>
 <tr><td>Eliminar</td><td><code>eliminar_mascota_y_duenio()</code></td><td>DELETE en mascota + DELETE condicional en propietario.</td><td><code>db.atomic()</code></td></tr></tbody></table>
-<div class="ccap">Listado 12. Alta coordinada de propietario y mascota.</div><pre>def crear_propietario_con_mascota(
+<div class="ccap">Listado 13. Alta coordinada de propietario y mascota.</div><pre>def crear_propietario_con_mascota(
     nombre: str,
     apellido: str,
     dni: str,
@@ -945,7 +1001,7 @@ La baja respeta el orden de las claves foráneas: primero se elimina la mascota 
 propietario (tabla padre), siempre dentro de la misma transacción. Si el propietario conserva otras
 mascotas, no se elimina.
 </p>
-<div class="ccap">Listado 13. Baja coordinada con verificación de mascotas restantes.</div><pre>def eliminar_mascota_y_duenio(id_propietario: int, id_mascota: int) -&gt; tuple[bool, bool]:
+<div class="ccap">Listado 14. Baja coordinada con verificación de mascotas restantes.</div><pre>def eliminar_mascota_y_duenio(id_propietario: int, id_mascota: int) -&gt; tuple[bool, bool]:
     """
     DELETE en 2 tablas relacionadas.
     Primero se elimina la mascota; si el duenio queda sin mascotas, se elimina
@@ -972,11 +1028,11 @@ mascotas, no se elimina.
 <h2>6.4 Ejecución y salida</h2>
 <p>
 El script ofrece tres modos: <code>--check</code> para verificar la conexión, <code>--demo</code> para
-ejecutar las cuatro operaciones sin intervención y <code>--menu</code> para operar de forma interactiva.
-La siguiente salida corresponde a una ejecución real de la demo contra la base poblada en la
-instancia de validación (puerto 3307); con los valores por defecto, la conexión apunta al puerto 3306.
+ejecutar las operaciones sin intervención y <code>--menu</code> para operar de forma interactiva. La
+salida siguiente es real, capturada en la instancia de validación (puerto 3307) y conectada como
+<code>admin_vet</code>.
 </p>
-<div class="ccap">Listado 14. Salida de la demo del CRUD.</div><pre>Conectado a 127.0.0.1:3307/veterinaria_integrador como root
+<div class="ccap">Listado 15. Salida de la demo del CRUD.</div><pre class="flow" style="font-size:6.8pt; line-height:1.28">Conectado a 127.0.0.1:3307/veterinaria_integrador como admin_vet
 ==============================================================================
  DEMO CRUD - peewee sobre propietario y mascota
 ==============================================================================
@@ -985,6 +1041,7 @@ instancia de validación (puerto 3307); con los valores por defecto, la conexió
  ID  Apellido y nombre                DNI        Telefono           Mascotas
 ------------------------------------------------------------------------------
   1  Fernandez, Lucia                 30111222   2615550101                2
+  7  Ferreyra, Lucia                  30444555   2615550111                1
   2  Gomez, Martin                    28444555   2615550102                2
   6  Herrera, Sofia                   33111222   2615550106                1
   5  Nunez, Valeria                   29888999   2615550105                2
@@ -993,19 +1050,48 @@ instancia de validación (puerto 3307); con los valores por defecto, la conexió
 ------------------------------------------------------------------------------
 
 [INSERT] Alta de propietario + mascota en una transaccion...
-  OK -&gt; propietario #8: Sofia Herrera (DNI 9223706)
-  OK -&gt; mascota     #10: Chispita (Hembra)
+  OK -&gt; propietario #9: Sofia Herrera (DNI 9161310)
+  OK -&gt; mascota     #11: Chispita (Hembra)
+
+[SELECT] Verificacion del alta con JOIN:
+
+--- Mascotas encontradas ---------------------------------------
+ ID  Mascota            Nacimiento   Sexo     Duenio                      
+------------------------------------------------------------------------------
+ 11  Chispita           2024-02-01   Hembra   Herrera, Sofia              
+------------------------------------------------------------------------------
 
 [UPDATE] Modificacion de telefono y nombre de la mascota...
-  OK -&gt; Sofia Herrera (DNI 9223706) | telefono: 2615559999
+  OK -&gt; Sofia Herrera (DNI 9161310) | telefono: 2615559999
   OK -&gt; mascota: Chispa
+
+[SELECT] Busqueda con LIKE por el apellido 'Herrera':
+
+--- Mascotas encontradas ---------------------------------------
+ ID  Mascota            Nacimiento   Sexo     Duenio                      
+------------------------------------------------------------------------------
+ 11  Chispa             2024-02-01   Hembra   Herrera, Sofia              
+  9  Chispita           2024-02-01   Hembra   Herrera, Sofia              
+------------------------------------------------------------------------------
 
 [DELETE] Baja de la mascota y del propietario de prueba...
   OK -&gt; mascota eliminada: True
   OK -&gt; propietario eliminado: True
 
+--- Propietarios y cantidad de mascotas -------------------------
+ ID  Apellido y nombre                DNI        Telefono           Mascotas
+------------------------------------------------------------------------------
+  1  Fernandez, Lucia                 30111222   2615550101                2
+  7  Ferreyra, Lucia                  30444555   2615550111                1
+  2  Gomez, Martin                    28444555   2615550102                2
+  6  Herrera, Sofia                   33111222   2615550106                1
+  5  Nunez, Valeria                   29888999   2615550105                2
+  3  Rodriguez, Carla                 32666777   +54 9 2615550103          1
+  4  Sosa, Diego                      35777888   2615550104                1
+------------------------------------------------------------------------------
+
 Demo finalizada correctamente.</pre>
-<div class="callout ok"><span class="t">Resultado</span>La demo completó el alta, la consulta con JOIN, la modificación, la búsqueda con LIKE y la baja. Al finalizar, la cantidad de propietarios volvió al valor inicial, lo que confirma que la baja se confirmó correctamente y que no quedaron registros de prueba.</div>
+<div class="callout ok"><span class="t">Resultado</span>La demo completó el alta, la consulta con JOIN, la modificación, la búsqueda con LIKE y la baja; al finalizar, la cantidad de propietarios volvió al valor inicial, lo que confirma que no quedaron registros de prueba.</div>
 
 
 <h1 id="s7"><span class="num">7</span>Pruebas y validación</h1>
@@ -1016,7 +1102,7 @@ script completo, se probaron las restricciones y se verificaron los permisos de 
 </p>
 
 <h2>7.1 Matriz de pruebas</h2>
-<div class="tcap">Tabla 27. Matriz de pruebas ejecutadas.</div><table class=""><thead><tr><th>#</th><th>Prueba</th><th>Acción</th><th>Resultado esperado</th><th>Estado</th></tr></thead><tbody><tr><td>1</td><td>Ejecución completa</td><td>Script SQL de principio a fin.</td><td>Sin errores; 11 tablas, 5 vistas y 5 usuarios.</td><td><span class="badge ok">OK</span></td></tr>
+<div class="tcap">Tabla 27. Matriz de pruebas ejecutadas.</div><table class=""><thead><tr><th>#</th><th>Prueba</th><th>Acción</th><th>Resultado esperado</th><th>Estado</th></tr></thead><tbody><tr><td>1</td><td>Ejecución completa</td><td>Script SQL de principio a fin.</td><td>Sin errores; 11 tablas, 5 vistas, 5 usuarios, 1 función y 1 procedimiento.</td><td><span class="badge ok">OK</span></td></tr>
 <tr><td>2</td><td>Conteo de filas</td><td>SELECT por tabla.</td><td>Conteos coherentes con los datos de prueba.</td><td><span class="badge ok">OK</span></td></tr>
 <tr><td>3</td><td>Integridad referencial</td><td>INSERT de mascota con propietario inexistente.</td><td>ERROR 1452.</td><td><span class="badge ok">OK</span></td></tr>
 <tr><td>4</td><td>Borrado restringido</td><td>DELETE de propietario con mascotas.</td><td>ERROR 1451.</td><td><span class="badge ok">OK</span></td></tr>
@@ -1024,24 +1110,28 @@ script completo, se probaron las restricciones y se verificaron los permisos de 
 <tr><td>6</td><td>CHECK de duración</td><td>INSERT de tratamiento con duración 0.</td><td>ERROR 3819.</td><td><span class="badge ok">OK</span></td></tr>
 <tr><td>7</td><td>Trigger de fecha</td><td>INSERT de mascota con fecha 2030-01-01.</td><td>ERROR 1644.</td><td><span class="badge ok">OK</span></td></tr>
 <tr><td>8</td><td>COMMIT</td><td>Alta de propietario y mascota.</td><td>Ambos registros persisten.</td><td><span class="badge ok">OK</span></td></tr>
-<tr><td>9</td><td>ROLLBACK</td><td>Alta de prueba y rollback.</td><td>El conteo vuelve al valor inicial.</td><td><span class="badge ok">OK</span></td></tr>
-<tr><td>10</td><td>Vista</td><td>SELECT sobre v_ficha_mascota.</td><td>9 filas con especie, raza y dueño.</td><td><span class="badge ok">OK</span></td></tr>
+<tr><td>9</td><td>ROLLBACK</td><td><code>sp_alta_mascota</code> con una raza inexistente.</td><td>ERROR 1452 capturado; el propietario tampoco queda registrado.</td><td><span class="badge ok">OK</span></td></tr>
+<tr><td>10</td><td>Vista</td><td>SELECT sobre v_ficha_mascota.</td><td>10 filas con especie, raza y dueño.</td><td><span class="badge ok">OK</span></td></tr>
 <tr><td>11</td><td>Permisos de lectura</td><td>consulta_vet sobre una tabla base.</td><td>ERROR 1142.</td><td><span class="badge ok">OK</span></td></tr>
 <tr><td>12</td><td>Permisos de escritura</td><td>recepcion_vet INSERT de propietario.</td><td>1 fila insertada.</td><td><span class="badge ok">OK</span></td></tr>
 <tr><td>13</td><td>Permisos clínicos</td><td>veterinario_vet UPDATE de diagnóstico.</td><td>1 fila actualizada.</td><td><span class="badge ok">OK</span></td></tr>
 <tr><td>14</td><td>Conexión Python</td><td><code>python veterinaria_crud.py --check</code>.</td><td>Conexión OK.</td><td><span class="badge ok">OK</span></td></tr>
-<tr><td>15</td><td>CRUD Python</td><td><code>python veterinaria_crud.py --demo</code>.</td><td>Alta, consulta, modificación y baja.</td><td><span class="badge ok">OK</span></td></tr></tbody></table>
+<tr><td>15</td><td>CRUD Python</td><td><code>python veterinaria_crud.py --demo</code>.</td><td>Alta, consulta, modificación y baja.</td><td><span class="badge ok">OK</span></td></tr>
+<tr><td>16</td><td>PROCEDURE, camino feliz</td><td><code>sp_alta_mascota</code> con la raza 4.</td><td><code>COMMIT</code>; propietario y mascota creados.</td><td><span class="badge ok">OK</span></td></tr>
+<tr><td>17</td><td>FUNCTION</td><td><code>fn_edad_anios</code> sobre las mascotas.</td><td>Edad en años coherente con la fecha de nacimiento.</td><td><span class="badge ok">OK</span></td></tr></tbody></table>
 
 <h2>7.2 Estado final de la base</h2>
 <p>
 Tras la ejecución completa del script, el conteo de filas es el siguiente. La diferencia entre los datos
 insertados y el estado final se explica por la eliminación en cascada de la consulta 9 (prueba del
-borrado) y por el alta de la transacción confirmada en la sección 6.1.
+borrado), por el alta confirmada en la sección 6.1 y por el alta confirmada a través del procedimiento de
+la sección 6.4. El intento fallido de la sección 6.4 no deja rastro: es justamente lo que demuestra el
+<code>ROLLBACK</code>.
 </p>
 <div class="tcap">Tabla 28. Conteo final de filas por tabla.</div><table class=""><thead><tr><th>Tabla</th><th>Filas</th><th>Observación</th></tr></thead><tbody><tr><td>especie</td><td>4</td><td>Perro, Gato, Conejo y Ave.</td></tr>
 <tr><td>raza</td><td>9</td><td>Razas distribuidas entre las cuatro especies.</td></tr>
-<tr><td>propietario</td><td>6</td><td>Cinco de prueba más el alta confirmada.</td></tr>
-<tr><td>mascota</td><td>9</td><td>Ocho de prueba más Chispita.</td></tr>
+<tr><td>propietario</td><td>7</td><td>Cinco de prueba más las dos altas confirmadas (secciones 6.1 y 6.4).</td></tr>
+<tr><td>mascota</td><td>10</td><td>Ocho de prueba más Chispita y Michi.</td></tr>
 <tr><td>veterinario</td><td>5</td><td>Uno sin consultas para probar LEFT JOIN.</td></tr>
 <tr><td>consulta</td><td>9</td><td>Diez de prueba menos la consulta eliminada.</td></tr>
 <tr><td>diagnostico</td><td>9</td><td>Uno por consulta; el de la consulta 9 se eliminó en cascada.</td></tr>
@@ -1051,7 +1141,7 @@ borrado) y por el alta de la transacción confirmada en la sección 6.1.
 <tr><td>internacion</td><td>3</td><td>Una activa (sin fecha de egreso).</td></tr></tbody></table>
 
 <h2>7.3 Pruebas de permisos</h2>
-<div class="tcap">Tabla 29. Verificación de permisos por rol.</div><table class=""><thead><tr><th>Usuario</th><th>Operación</th><th>Esperado</th><th>Obtenido</th></tr></thead><tbody><tr><td>consulta_vet</td><td>SELECT sobre v_ficha_mascota</td><td>Permitido</td><td>9 filas</td></tr>
+<div class="tcap">Tabla 29. Verificación de permisos por rol.</div><table class=""><thead><tr><th>Usuario</th><th>Operación</th><th>Esperado</th><th>Obtenido</th></tr></thead><tbody><tr><td>consulta_vet</td><td>SELECT sobre v_ficha_mascota</td><td>Permitido</td><td>10 filas</td></tr>
 <tr><td>consulta_vet</td><td>SELECT sobre propietario</td><td>Denegado</td><td>ERROR 1142</td></tr>
 <tr><td>recepcion_vet</td><td>INSERT en propietario</td><td>Permitido</td><td>1 fila</td></tr>
 <tr><td>recepcion_vet</td><td>DELETE en propietario</td><td>Denegado</td><td>ERROR 1142</td></tr>
@@ -1110,13 +1200,13 @@ proyecto y reproducir la base y el CRUD.
 Los pasos previstos para publicar el repositorio son los siguientes. Se incluye un archivo
 <code>.gitignore</code> para excluir entornos virtuales, cachés y archivos locales de configuración.
 </p>
-<div class="ccap">Listado 15. Comandos para publicar el repositorio.</div><pre>git init
+<div class="ccap">Listado 16. Comandos para publicar el repositorio.</div><pre>git init
 git add .
 git commit -m "Proyecto integrador: base de datos, CRUD y documentacion"
 git branch -M main
 git remote add origin https://github.com/NeruTrash/base-datos-integrador-veterinaria.git
 git push -u origin main</pre>
-<div class="ccap">Listado 16. Contenido sugerido de .gitignore.</div><pre>__pycache__/
+<div class="ccap">Listado 17. Contenido sugerido de .gitignore.</div><pre>__pycache__/
 *.py[cod]
 .venv/
 venv/
@@ -1158,16 +1248,15 @@ especialmente valiosa, porque obligó a distinguir entre un esquema que «compil
 realmente protege los datos.
 </p>
 <p>
-También se verificó el valor de las vistas como contrato de lectura y como mecanismo de seguridad. El
-usuario de consulta pública no necesita conocer la estructura interna de las tablas: le alcanza con las
-cinco vistas para obtener la información que su rol requiere.
+Las vistas funcionan además como contrato de lectura: el usuario de consulta pública obtiene lo que su
+rol necesita sin conocer la estructura interna de las tablas.
 </p>
 
 <h2>9.4 Trabajo futuro</h2>
 <ul>
   <li>Incorporar una interfaz web o de escritorio para reemplazar el menú de consola.</li>
   <li>Agregar módulos de turnos, facturación y stock de medicamentos.</li>
-  <li>Implementar procedimientos almacenados para las operaciones de alta coordinada.</li>
+  <li>Extender los procedimientos a la baja coordinada y al alta de consultas completas.</li>
 </ul>
 
 <h2>9.5 Conclusión</h2>
@@ -1192,9 +1281,11 @@ próximas etapas.
   <li>Instalar las dependencias de Python:
     <pre>pip install -r python/requirements.txt</pre>
   </li>
-  <li>Configurar las variables de entorno si los valores por defecto no coinciden:
-    <pre>$env:VET_USER = "root"
-$env:VET_PASSWORD = "tu_contraseña"
+  <li>La aplicación se conecta por defecto con el usuario <code>admin_vet</code> y la contraseña
+    <code>AdminVet2026!</code>, creados por el propio script. Solo si se cambió esa contraseña hay que
+    ajustar las variables:
+    <pre>$env:VET_USER = "admin_vet"
+$env:VET_PASSWORD = "AdminVet2026!"
 $env:VET_DB = "veterinaria_integrador"</pre>
   </li>
   <li>Verificar la conexión y ejecutar la demo:
@@ -1213,6 +1304,7 @@ python python/veterinaria_crud.py --demo</pre>
   <li>Script SQL completo y ejecutable sin errores.</li>
   <li>Base poblada con datos coherentes y verificables.</li>
   <li>DDL, DCL, DML, COMMIT, ROLLBACK y funciones nativas.</li>
+  <li>FUNCTION y PROCEDURE almacenados, con COMMIT o ROLLBACK automático según el resultado.</li>
   <li>Cinco vistas y cinco usuarios con permisos diferenciados.</li>
   <li>CRUD en Python con peewee sobre dos tablas relacionadas.</li>
   <li>Diagrama de Chen, pata de gallo y modelo físico EER.</li>

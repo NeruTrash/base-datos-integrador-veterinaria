@@ -13,11 +13,11 @@
 -- Contenido:
 --   0. Creacion de la base
 --   1. DDL  - Tablas, claves y restricciones
---   2. Triggers de validacion
+--   2. Triggers de validacion y FUNCTION auxiliar
 --   3. Datos de prueba (poblado)
 --   4. Vistas
 --   5. DCL  - Usuarios y permisos
---   6. DML  - Transacciones, COMMIT, ROLLBACK y funciones nativas
+--   6. DML  - Transacciones, PROCEDURE con COMMIT/ROLLBACK y funciones nativas
 --   7. Consultas de verificacion (JOIN, GROUP BY, LIKE, subconsultas)
 --   8. Verificacion final
 -- ----------------------------------------------------------------------------
@@ -270,7 +270,7 @@ CREATE TABLE internacion (
 
 
 -- ============================================================================
--- 2. TRIGGERS DE VALIDACION
+-- 2. TRIGGERS DE VALIDACION Y FUNCTION AUXILIAR
 --    MySQL no permite CURDATE() dentro de un CHECK, por eso la validacion de
 --    fechas de nacimiento se resuelve con triggers.
 -- ============================================================================
@@ -298,6 +298,25 @@ BEGIN
         SIGNAL SQLSTATE '45000'
             SET MESSAGE_TEXT = 'La fecha de nacimiento no puede ser futura';
     END IF;
+END$$
+
+DELIMITER ;
+
+-- ----------------------------------------------------------------------------
+-- 2.1 FUNCTION: edad en anios
+--     Recibe la fecha de nacimiento y la fecha de corte. Es DETERMINISTIC
+--     porque el resultado depende solo de sus argumentos: asi no se necesita
+--     el privilegio SUPER ni log_bin_trust_function_creators.
+-- ----------------------------------------------------------------------------
+DROP FUNCTION IF EXISTS fn_edad_anios;
+
+DELIMITER $$
+
+CREATE FUNCTION fn_edad_anios (p_nacimiento DATE, p_corte DATE)
+RETURNS INT
+DETERMINISTIC
+BEGIN
+    RETURN TIMESTAMPDIFF(YEAR, p_nacimiento, p_corte);
 END$$
 
 DELIMITER ;
@@ -673,18 +692,75 @@ DELETE FROM consulta WHERE id_consulta = 9;
 COMMIT;
 
 -- ----------------------------------------------------------------------------
--- 6.4 ROLLBACK: la insercion se deshace y la tabla queda igual
+-- 6.4 PROCEDURE: alta de propietario + mascota con COMMIT o ROLLBACK automatico
+--     La insercion toca DOS tablas relacionadas. Si la segunda falla (por
+--     ejemplo, una raza inexistente), el EXIT HANDLER deshace tambien la
+--     primera: el propietario NO queda registrado. Si todo sale bien, COMMIT.
 -- ----------------------------------------------------------------------------
-START TRANSACTION;
+DROP PROCEDURE IF EXISTS sp_alta_mascota;
 
-INSERT INTO propietario (nombre, apellido, dni, telefono, email, direccion)
-VALUES ('Prueba', 'Rollback', '99000111', '0000000000', 'rollback@mail.com', 'Calle Falsa 123');
+DELIMITER $$
 
-SELECT COUNT(*) AS propietarios_dentro_de_la_transaccion FROM propietario;
+CREATE PROCEDURE sp_alta_mascota (
+    IN  p_nombre      VARCHAR(50),
+    IN  p_apellido    VARCHAR(50),
+    IN  p_dni         VARCHAR(10),
+    IN  p_telefono    VARCHAR(20),
+    IN  p_email       VARCHAR(100),
+    IN  p_direccion   VARCHAR(150),
+    IN  p_mascota     VARCHAR(50),
+    IN  p_nacimiento  DATE,
+    IN  p_sexo        VARCHAR(10),
+    IN  p_id_raza     INT UNSIGNED,
+    OUT p_resultado   VARCHAR(10),
+    OUT p_id_mascota  INT UNSIGNED
+)
+BEGIN
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        ROLLBACK;
+        SET p_resultado  = 'ROLLBACK';
+        SET p_id_mascota = NULL;
+    END;
 
-ROLLBACK;
+    START TRANSACTION;
 
-SELECT COUNT(*) AS propietarios_despues_del_rollback FROM propietario;
+    INSERT INTO propietario (nombre, apellido, dni, telefono, email, direccion)
+    VALUES (p_nombre, p_apellido, p_dni, p_telefono, p_email, p_direccion);
+
+    SET @id_duenio_nuevo = LAST_INSERT_ID();
+
+    INSERT INTO mascota (nombre, fecha_nacimiento, sexo, antecedentes_clinicos, id_propietario, id_raza)
+    VALUES (p_mascota, p_nacimiento, p_sexo, 'Sin antecedentes.', @id_duenio_nuevo, p_id_raza);
+
+    SET p_id_mascota = LAST_INSERT_ID();
+
+    COMMIT;
+    SET p_resultado = 'COMMIT';
+END$$
+
+DELIMITER ;
+
+-- Caso 1: la raza 4 existe -> las dos inserciones se confirman (COMMIT)
+CALL sp_alta_mascota(
+    'Lucia', 'Ferreyra', '30444555', '2615550111', 'lucia.ferreyra@mail.com',
+    'San Martin 210', 'Michi', '2023-05-10', 'Hembra', 4,
+    @resultado_ok, @id_mascota_ok
+);
+
+SELECT @resultado_ok AS resultado, @id_mascota_ok AS id_mascota_creada;
+SELECT COUNT(*) AS propietarios_con_dni_30444555 FROM propietario WHERE dni = '30444555';
+
+-- Caso 2: la raza 9999 NO existe -> falla la segunda insercion y se deshace
+--         todo (ERROR 1452 capturado por el handler; el script continua)
+CALL sp_alta_mascota(
+    'Bruno', 'Sosa', '30444556', '2615550112', 'bruno.sosa@mail.com',
+    'Belgrano 320', 'Toby', '2022-01-15', 'Macho', 9999,
+    @resultado_fail, @id_mascota_fail
+);
+
+SELECT @resultado_fail AS resultado, @id_mascota_fail AS id_mascota_creada;
+SELECT COUNT(*) AS propietarios_con_dni_30444556 FROM propietario WHERE dni = '30444556';
 
 -- ----------------------------------------------------------------------------
 -- 6.5 UPDATE con funciones nativas sobre una tabla
@@ -788,6 +864,16 @@ SELECT * FROM v_ficha_mascota ORDER BY mascota;
 SELECT * FROM v_vacunas_pendientes;
 SELECT * FROM v_internaciones_activas;
 SELECT * FROM v_resumen_veterinario ORDER BY total_consultas DESC;
+
+-- 7.8 Uso de la FUNCTION fn_edad_anios dentro de una consulta
+SELECT
+    m.nombre                                   AS mascota,
+    r.nombre_raza                              AS raza,
+    fn_edad_anios(m.fecha_nacimiento, CURDATE()) AS edad_anios
+FROM mascota m
+INNER JOIN raza r ON r.id_raza = m.id_raza
+ORDER BY edad_anios DESC, mascota
+LIMIT 10;
 
 
 -- ============================================================================
